@@ -1,0 +1,186 @@
+import h5py
+import numpy as np
+from scipy.signal import butter, filtfilt, hilbert
+import numba
+import matplotlib.pyplot as plt
+import matplotlib
+from tqdm import tqdm
+
+
+
+matplotlib.use("Qt5Agg")
+
+
+class RECO_NUMBA:
+
+    # --- MESHGRID ---
+    @staticmethod
+    def MESHGRID_3D(xstart: int, xend: int, ystart: int, yend: int, zstart: int, zend: int, stepx: int, stepy: int,
+                    stepz: int):
+        """
+        définition de la zone de reconstruction
+        :param xstart: Xmoins   mm
+        :param xend: Xplus mm
+        :param ystart: Ymoins mm
+        :param yend: Yplus mm
+        :param zstart: Zmoins mm
+        :param zend: Zplus mm
+        :param step: Pas reconstruction en mm
+        :return: matrice reconstruction
+        """
+
+        x = np.arange(xstart, xend + stepx, stepx)
+        y = np.arange(ystart, yend + stepy, stepy)
+        z = np.arange(zstart, zend + stepz, stepz)
+
+        X, Y, Z = np.meshgrid(x, y, z, indexing='ij')
+
+        X = np.transpose(X, (2, 1, 0))
+        Y = np.transpose(Y, (2, 1, 0))
+        Z = np.transpose(Z, (2, 1, 0))
+        return X, Y, Z
+
+
+    # --- Wrapper avec STEP  ---
+    @staticmethod
+    def RECO_SAFT_NUMBA_LINEAR(
+        Bscan,                   # shape (num_depths, num_scans)
+        wave_velocity,           # mm/µs
+        sampling_frequency,      # MHz
+        STEP,                    # pas linéaire en mm
+        vibrometre_offset,       # µs
+        pretrig,                 # %
+        X, Y, Z,                 # maillage (Z, Y, X)
+        lowpass, highpass,       # MHz
+        Delta_X, Delta_Y,        # mm
+        show_progress=False
+    ):
+        """
+        Reconstruction SAFT optimisée Numba, balayage linéaire défini par STEP.
+        """
+        num_scans  = Bscan.shape[1]
+        num_depths = Bscan.shape[0]
+
+        # --- calcul du vecteur de positions X sur [-STEP*(N//2), STEP*(N//2)+STEP[
+        startposition = - (STEP * (num_scans // 2))
+        endposition   =   STEP * (num_scans // 2) + STEP
+        VecteurposX   = np.arange(startposition, endposition, STEP)
+
+        # --- filtrage bande + Hilbert
+        nyq        = 0.5 * sampling_frequency * 1e6
+        low, high  = lowpass * 1e6 / nyq, highpass * 1e6 / nyq
+        b, a       = butter(5, [low, high], btype='band')
+        Bscan_filt = filtfilt(b, a, Bscan, axis=0)
+        Bscan_hilb = np.real(hilbert(Bscan_filt, axis=0))
+
+        # --- reconstruction
+        Nz, Ny, Nx = X.shape
+        pixel_sum  = np.zeros((Nz, Ny, Nx), dtype=np.float32)
+
+        if show_progress:
+            for k in tqdm(range(num_scans), desc="SAFT linéaire", unit="scan"):
+                bs = Bscan_hilb[:, k:k+1]
+                xp = VecteurposX[k:k+1]
+                partial = RECO_NUMBA.reco_saft_das_numba(
+                    bs, xp, X, Y, Z,
+                    wave_velocity, sampling_frequency,
+                    vibrometre_offset, pretrig,
+                    Delta_X, Delta_Y
+                )
+                pixel_sum += partial
+        else:
+            pixel_sum = RECO_NUMBA.reco_saft_das_numba(
+                Bscan_hilb, VecteurposX, X, Y, Z,
+                wave_velocity, sampling_frequency,
+                vibrometre_offset, pretrig,
+                Delta_X, Delta_Y
+            )
+
+        return np.abs(pixel_sum)
+
+    # --- FONCTION NUMBA DE RECONSTRUCTION ---
+    @staticmethod
+    @numba.njit(parallel=True, fastmath=True)
+    def reco_saft_das_numba(Bscan_hilb, VecteurposX, X, Y, Z,
+                            wave_velocity, sampling_frequency,
+                            vibrometre_offset, pretrig, Delta_X, Delta_Y):
+        num_scans = Bscan_hilb.shape[1]
+        num_depths = Bscan_hilb.shape[0]
+        Nz, Ny, Nx = X.shape
+        pixel_sum = np.zeros((Nz, Ny, Nx), dtype=np.float32)
+
+        for k in numba.prange(num_scans):
+            xpos = VecteurposX[k]
+            ypos = 0.0  # Y traducteur
+            zpos = 0.0  # Z traducteur
+
+            for iz in range(Nz):
+                for iy in range(Ny):
+                    for ix in range(Nx):
+                        xg = X[iz, iy, ix]
+                        yg = Y[iz, iy, ix]
+                        zg = Z[iz, iy, ix]
+
+                        TOF1 = ((xg - xpos) ** 2 + (yg - ypos) ** 2 + (zg - zpos) ** 2) ** 0.5 / wave_velocity
+                        TOF2 = ((xg - (xpos + Delta_X)) ** 2 + (yg - (ypos + Delta_Y)) ** 2 + (
+                                    zg - zpos) ** 2) ** 0.5 / wave_velocity
+                        TOF = TOF1 + TOF2 + vibrometre_offset
+
+                        idx = int(np.round(TOF * sampling_frequency))
+                        if pretrig != 0:
+                            idx += int(num_depths * pretrig / 100)
+
+                        if idx < 0:
+                            idx = 0
+                        elif idx >= num_depths:
+                            idx = num_depths - 1
+
+                        pixel_sum[iz, iy, ix] += Bscan_hilb[idx, k]
+
+        return pixel_sum
+
+    from tqdm import tqdm
+    @staticmethod
+    def RECO_SAFT_NUMBA_THETA(
+            Bscan, wave_velocity, sampling_frequency, radiusofcircle, dtheta,
+            vibrometre_offset, pretrig, X, Y, Z, lowpass, highpass, Delta_X, Delta_Y,
+            show_progress=True):
+        """
+        Reconstruction DAS rapide avec affichage de la progression sans pénaliser Numba.
+        """
+        num_scans = Bscan.shape[1]
+        # Calcul pitch et positions traducteur
+        perimeter = 2 * np.pi * radiusofcircle
+        pitch = (perimeter * dtheta) / 360
+        startposition = -(pitch * (num_scans // 2))
+        VecteurposX = startposition + np.arange(num_scans) * pitch
+
+        # Filtrage hilbert + bande passante (vectorisé)
+        nyq = 0.5 * sampling_frequency * 1e6
+        low = lowpass * 1e6 / nyq
+        high = highpass * 1e6 / nyq
+        b, a = butter(5, [low, high], btype='band')
+        Bscan_filt = filtfilt(b, a, Bscan, axis=0)
+        Bscan_hilb = np.real(hilbert(Bscan_filt, axis=0))
+
+        # Si on veut suivre la progression, découpe en tranches
+        if show_progress:
+            num_scans = Bscan_hilb.shape[1]
+            Nz, Ny, Nx = X.shape
+            pixel_sum = np.zeros((Nz, Ny, Nx), dtype=np.float32)
+            for k in tqdm(range(num_scans), desc="Reconstruction SAFT", unit="scan"):
+                Bscan_hilb_k = Bscan_hilb[:, k:k + 1]
+                Xpos_k = VecteurposX[k:k + 1]
+                partial_sum = RECO_NUMBA.reco_saft_das_numba(
+                    Bscan_hilb_k, Xpos_k, X, Y, Z,
+                    wave_velocity, sampling_frequency,
+                    vibrometre_offset, pretrig, Delta_X, Delta_Y)
+                pixel_sum += partial_sum
+            return np.abs(pixel_sum)
+        else:
+            # Appel full-parallèle si pas besoin de suivi
+            pixel_sum = RECO_NUMBA.reco_saft_das_numba(
+                Bscan_hilb, VecteurposX, X, Y, Z,
+                wave_velocity, sampling_frequency,
+                vibrometre_offset, pretrig, Delta_X, Delta_Y)
+            return np.abs(pixel_sum)
